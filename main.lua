@@ -7,7 +7,7 @@ AJBK（AI 百科）：把 AI 当字典、词典用。
   3. 主菜单 搜索 → AJBK 设置（sorting_hint = "search"）。
 
 点击后携带提示词向 OpenAI 兼容的 AI 提供商发起一次性小请求（默认关闭思考、
-max_tokens=512），结果经纯文本后处理后显示在原生查询窗口。
+max_tokens=1024），结果经纯文本后处理后显示在原生查询窗口。
 选中文字路径会额外带上前后文、所在整句、书籍元数据与章节进度
 （见 ajbk_context.lua），以抵消电子墨水屏拖选不准的问题；
 结果仍由原生 showDict 窗口渲染，因此翻页、选中、TTS 全部可用。
@@ -162,6 +162,13 @@ end
 --- on_done(ok, value)：ok=false 表示请求失败但流程正常，value 是错误文本；
 --- 用户中途取消时 on_done 不会被调用。
 function AJBK:runWithProgress(progress_text, task, on_done, show_delay)
+    -- 防重入：菜单项连点会同时起两个子进程，256MB 设备上第二个很可能把
+    -- reader 顶到 OOM 被杀；查询本来就是"一次一个"
+    if self._querying then
+        self:showInfo(_("AJBK 正在查询，请等这一次结束。"), 3)
+        return
+    end
+    self._querying = true
     local Trapper = require("ui/trapper")
     local InfoMessage = require("ui/widget/infomessage")
     Trapper:wrap(function()
@@ -170,12 +177,38 @@ function AJBK:runWithProgress(progress_text, task, on_done, show_delay)
             show_delay = show_delay or 0.5,
         }
         UIManager:show(progress)
-        local go_on, ok, value = Trapper:dismissableRunInSubprocess(task, progress)
+        -- 用 pcall 包住阻塞调用：不管中途抛错还是用户取消，_querying 都必须
+        -- 复位，否则一次异常会让插件此后每次都提示"正在查询"
+        local called, go_on, ok, value = pcall(Trapper.dismissableRunInSubprocess,
+            Trapper, task, progress)
         UIManager:close(progress)
+        self._querying = false
+        if not called then
+            self:showInfo(_("AJBK 查询异常中止，请重试。"), 5)
+            return
+        end
         if go_on then
             on_done(ok, value)
         end
     end)
+end
+
+--- 保存设置的统一出口：失败时必须让用户看见，而不是当成已保存（save() 只有
+--- "设置目录不可写"一种失败原因）。ok_text 为空时只报失败。
+function AJBK:saveOrWarn(saved, ok_text)
+    if saved == false then
+        self:showInfo(_("保存失败：设置目录不可写。"), 5)
+        return false
+    end
+    if ok_text then
+        self:showInfo(ok_text, 3)
+    end
+    return true
+end
+
+-- 手改配置时 name 可能缺失；拼进文案前统一兜底，免得某个分支单独 nil 报错
+local function providerLabel(provider)
+    return provider and (provider.name or provider.id) or "?"
 end
 
 --- 核心：上下文 → 提示词 → AI 请求 → 原生窗口展示。
@@ -197,12 +230,12 @@ function AJBK:queryWord(word, boxes, ui, highlight, selected_text)
         return
     end
     if provider.need_key ~= false and (provider.api_key == nil or provider.api_key == "") then
-        self:showInfo(T(_("AJBK：请先为「%1」填写 API Key（AJBK → 提供商与模型）。"), provider.name), 8)
+        self:showInfo(T(_("AJBK：请先为「%1」填写 API Key（AJBK → 提供商与模型）。"), providerLabel(provider)), 8)
         return
     end
     local model = AjbkSettings.getEffectiveModel(provider)
     if not model or model == "" then
-        self:showInfo(T(_("AJBK：请先为「%1」选择模型（AJBK → 提供商与模型 → 该提供商）。"), provider.name), 8)
+        self:showInfo(T(_("AJBK：请先为「%1」选择模型（AJBK → 提供商与模型 → 该提供商）。"), providerLabel(provider)), 8)
         return
     end
 
@@ -213,7 +246,9 @@ function AJBK:queryWord(word, boxes, ui, highlight, selected_text)
         return
     end
 
-    -- 上下文采集放在联网判断之后：离线重试时不必重复取一遍书里的文字
+    -- 上下文采集放在联网判断之后：离线重试时不必重复取一遍书里的文字。
+    -- 它是同步的 crengine C 调用（取选区、扩句），不涉及网络或大循环，最坏
+    -- 几十毫秒；要塞进可取消的子进程得跨进程序列化选区，得不偿失
     local vars = AjbkContext.build(ui, word, selected_text, provider, model)
     -- 目标语言是用户设置而非"上下文"，在这里补进去
     vars.target_language = AjbkSettings.getTargetLanguage()
@@ -263,8 +298,14 @@ function AJBK:showResult(ui, word, content, boxes, highlight)
     if type(dictionary.dismissLookupInfo) == "function" then
         pcall(dictionary.dismissLookupInfo, dictionary)
     end
-    dictionary:showDict(word, results, boxes)
+    -- showDict 内部会碰高亮/跳转等 reader 状态；它抛错时至少要把借出去的
+    -- highlight 还原，否则高亮会一直留在页面上
+    local shown, show_err = pcall(dictionary.showDict, dictionary, word, results, boxes)
     dictionary.highlight = old_highlight
+    if not shown then
+        logger.warn("AJBK: showDict 失败 " .. tostring(show_err))
+        self:showInfo(T(_("AJBK 结果窗口打开失败：%1"), tostring(show_err)), 6)
+    end
 end
 
 -- ----------------------------------------------------------------
@@ -290,7 +331,7 @@ function AJBK:addToMainMenu(menu_items)
             {
                 text_func = function()
                     local p = AjbkSettings.getActiveProvider()
-                    return T(_("提供商与模型（当前：%1）"), p and p.name or _("未配置"))
+                    return T(_("提供商与模型（当前：%1）"), p and providerLabel(p) or _("未配置"))
                 end,
                 sub_item_table_func = function()
                     return self:genProviderManageMenu()
@@ -343,7 +384,8 @@ function AJBK:genProviderManageMenu()
         end,
     }
 
-    for _, p in ipairs(providers) do
+    for i = 1, #providers do
+        local p = providers[i]
         items[#items + 1] = {
             -- 手改配置文件时可能缺 name，缺了就用 id 兜底：
             -- nil .. " ●" 会直接抛错，整个菜单打不开
@@ -359,10 +401,11 @@ function AJBK:genPresetMenu()
     local providers = AjbkSettings.getProviders()
     local presets = require("ajbk_presets")
     local sub = {}
-    for _, preset in ipairs(presets) do
+    for i = 1, #presets do
+        local preset = presets[i]
         local exists = false
-        for _, p in ipairs(providers) do
-            if p.id == preset.id then
+        for j = 1, #providers do
+            if providers[j].id == preset.id then
                 exists = true
                 break
             end
@@ -415,7 +458,7 @@ function AJBK:genProviderEditMenu(p)
                 return AjbkSettings.getActiveId() ~= p.id
             end,
             callback = function(touchmenu)
-                AjbkSettings.setActiveId(p.id)
+                self:saveOrWarn(AjbkSettings.setActiveId(p.id))
                 if touchmenu then
                     touchmenu:updateItems()
                 end
@@ -444,7 +487,11 @@ function AJBK:genProviderEditMenu(p)
             -- 烧在推理上，回来只有 reasoning_content，正文是空的
             text_func = function()
                 local styles = AjbkSettings.THINKING_STYLES
-                for _, s in ipairs(styles) do
+                -- 必须用索引循环：for _, s in ipairs() 的下划线会把模块顶部的
+                -- local _ = require("gettext") 遮成数字，菜单一渲染就是
+                -- "attempt to call a number value"，错误冒出主循环直接杀掉 reader
+                for i = 1, #styles do
+                    local s = styles[i]
                     if s.key == p.thinking_style then
                         return T(_("思考参数（当前：%1）"), _(s.label))
                     end
@@ -454,7 +501,9 @@ function AJBK:genProviderEditMenu(p)
             keep_menu_open = true,
             sub_item_table_func = function()
                 local items = {}
-                for _, s in ipairs(AjbkSettings.THINKING_STYLES) do
+                -- 同上：不能写 for _, s，否则这里同样是在调用一个数字
+                for i = 1, #AjbkSettings.THINKING_STYLES do
+                    local s = AjbkSettings.THINKING_STYLES[i]
                     items[#items + 1] = {
                         text = _(s.label),
                         checked_func = function()
@@ -462,7 +511,11 @@ function AJBK:genProviderEditMenu(p)
                         end,
                         keep_menu_open = true,
                         callback = function(touchmenu)
-                            AjbkSettings.updateProvider(p.id, { thinking_style = s.key })
+                            -- 选「无」时 s.key 为 nil，而 { thinking_style = nil } 是
+                            -- 空表，旧实现根本删不掉旧值；第三个参数显式清键
+                            local patch = s.key and { thinking_style = s.key } or {}
+                            local clear = s.key and nil or { "thinking_style" }
+                            self:saveOrWarn(AjbkSettings.updateProvider(p.id, patch, clear))
                             if touchmenu then
                                 touchmenu:updateItems()
                             end
@@ -477,7 +530,7 @@ function AJBK:genProviderEditMenu(p)
             callback = function(touchmenu)
                 local ConfirmBox = require("ui/widget/confirmbox")
                 UIManager:show(ConfirmBox:new{
-                    text = T(_("删除提供商「%1」及其 API Key？"), p.name),
+                    text = T(_("删除提供商「%1」及其 API Key？"), providerLabel(p)),
                     ok_text = _("删除"),
                     ok_callback = function()
                         local removed, err = AjbkSettings.removeProvider(p.id)
@@ -528,7 +581,7 @@ function AJBK:showApiKeyDialog(p)
     local InputDialog = require("ui/widget/inputdialog")
     local dialog
     dialog = InputDialog:new{
-        title = T(_("「%1」API Key"), p.name),
+        title = T(_("「%1」API Key"), providerLabel(p)),
         input = p.api_key or "",
         -- 掩码是 text_type；input_type 只控制数字键盘，写成 password 毫无效果
         text_type = "password",
@@ -572,7 +625,7 @@ function AJBK:showBaseUrlDialog(p)
     local InputDialog = require("ui/widget/inputdialog")
     local dialog
     dialog = InputDialog:new{
-        title = T(_("「%1」API 地址"), p.name),
+        title = T(_("「%1」API 地址"), providerLabel(p)),
         input = p.base_url or "",
         input_hint = "https://host/v1",
         description = _("OpenAI 兼容根地址，将拼接 /chat/completions 与 /models。本机服务请写全 http://。"),
@@ -765,22 +818,25 @@ function AJBK:showModelListDialog(provider, models, touchmenu)
     local current = AjbkSettings.getEffectiveModel(provider)
     local model_menu
     local item_table = {}
-    for _, m in ipairs(models) do
+    -- 循环变量必须用索引：写成 for _, m 会遮住模块顶部的 gettext `_`，
+    -- 下面回调里的 _() 就变成调用一个数字，一点"选模型"立刻杀掉 reader
+    for i = 1, #models do
+        local m = models[i]
         item_table[#item_table + 1] = {
             -- 标出当前生效的模型：列表动辄上百项，没有标记等于每次都要重新找
             text = (m == current and "● " or "") .. m,
             callback = function()
-                AjbkSettings.setModel(provider.id, m)
+                local saved = AjbkSettings.setModel(provider.id, m)
                 UIManager:close(model_menu)
                 if touchmenu then
                     touchmenu:updateItems()
                 end
-                self:showInfo(T(_("已选择模型：%1"), m), 2)
+                self:saveOrWarn(saved, T(_("已选择模型：%1"), m))
             end,
         }
     end
     model_menu = Menu:new{
-        title = T(_("选择模型 — %1"), provider.name),
+        title = T(_("选择模型 — %1"), providerLabel(provider)),
         item_table = item_table,
         width = Screen:getWidth(),
         height = Screen:getHeight(),
@@ -792,7 +848,7 @@ function AJBK:showManualModelDialog(provider, touchmenu)
     local InputDialog = require("ui/widget/inputdialog")
     local dialog
     dialog = InputDialog:new{
-        title = T(_("「%1」模型名"), provider.name),
+        title = T(_("「%1」模型名"), providerLabel(provider)),
         input = AjbkSettings.getEffectiveModel(provider) or "",
         input_hint = "deepseek-chat",
         buttons = {
@@ -810,15 +866,17 @@ function AJBK:showManualModelDialog(provider, touchmenu)
                     callback = function()
                         local model = trim(dialog:getInputText())
                         if model == "" then
+                            -- 静默 return 会让人以为"点了没反应"，明确说一句
+                            self:showInfo(_("模型名不能为空。"), 3)
                             return
                         end
-                        AjbkSettings.setModel(provider.id, model)
+                        local saved = AjbkSettings.setModel(provider.id, model)
                         UIManager:close(dialog)
                         -- 父菜单是 keep_menu_open 打开的，不刷新就会一直显示旧模型名
                         if touchmenu then
                             touchmenu:updateItems()
                         end
-                        self:showInfo(T(_("模型已设为：%1"), model), 2)
+                        self:saveOrWarn(saved, T(_("模型已设为：%1"), model))
                     end,
                 },
             },
@@ -839,7 +897,7 @@ function AJBK:genThinkingMenu()
         enable_thinking = _("通过 enable_thinking 参数控制"),
         reasoning_effort = _("通过 reasoning_effort 参数控制（部分推理模型无法完全关闭）"),
         openrouter_reasoning = _("通过 reasoning 参数控制"),
-        model_choice = _("该提供商通过选择模型控制思考（如 deepseek-chat / deepseek-reasoner）"),
+        model_choice = _("该提供商靠选模型控制思考（如 deepseek-chat / deepseek-reasoner）；档位对它无效"),
     }
     if not provider then
         style_hint = _("未配置提供商")
@@ -853,7 +911,7 @@ function AJBK:genThinkingMenu()
 
     local items = {
         {
-            text = T(_("当前提供商：%1"), provider and provider.name or _("未配置")),
+            text = T(_("当前提供商：%1"), provider and providerLabel(provider) or _("未配置")),
             enabled_func = function() return false end,
         },
         {
@@ -862,22 +920,31 @@ function AJBK:genThinkingMenu()
         },
     }
     local levels = {
-        { id = "off", text = _("关闭（推荐，响应最快）") },
-        { id = "low", text = _("低") },
+        { id = "off", text = _("关闭（不思考，响应最快）") },
+        { id = "low", text = _("低（推荐：思考最短，兼顾速度）") },
         { id = "medium", text = _("中") },
         { id = "high", text = _("高") },
     }
-    for _, lvl in ipairs(levels) do
+    for i = 1, #levels do
+        local lvl = levels[i]
         items[#items + 1] = {
             text = lvl.text,
             radio = true,
             enabled_func = function() return mapped end,
+            -- 该提供商不支持档位（model_choice）时不能显示勾选：一个勾着
+            -- 却点不动的选项比没有更让人困惑
             checked_func = function()
-                return AjbkSettings.getThinking() == lvl.id
+                return mapped and AjbkSettings.getThinking() == lvl.id
             end,
             callback = function()
-                AjbkSettings.setThinking(lvl.id)
+                self:saveOrWarn(AjbkSettings.setThinking(lvl.id))
             end,
+        }
+    end
+    if mapped then
+        items[#items + 1] = {
+            text = _("思考要先推理再作答，等待会明显变长（最长约 5 分钟）；\n进度框可随时取消。"),
+            enabled_func = function() return false end,
         }
     end
     return items
@@ -889,7 +956,8 @@ function AJBK:genTargetLanguageMenu()
     local items = {}
     -- 循环变量不能叫 _：那会把模块顶部 local _ = require("gettext") 遮住，
     -- 循环体里 _("...") 就变成"调用一个数字"，设备上直接崩出 reader.lua
-    for index, lang in ipairs(AjbkSettings.TARGET_LANGUAGES) do
+    for i = 1, #AjbkSettings.TARGET_LANGUAGES do
+        local lang = AjbkSettings.TARGET_LANGUAGES[i]
         items[#items + 1] = {
             text = _(lang.label),
             radio = true,
@@ -1007,7 +1075,7 @@ function AJBK:genPromptMenu()
                     text = _("恢复默认提示词？"),
                     ok_text = _("恢复"),
                     ok_callback = function()
-                        AjbkSettings.resetPrompt()
+                        self:saveOrWarn(AjbkSettings.resetPrompt())
                         if touchmenu then
                             touchmenu:updateItems()
                         end
@@ -1031,7 +1099,8 @@ function AJBK:genPlaceholderMenu()
         },
     }
     -- 同上：循环变量别用 _，会遮住 gettext
-    for index, ph in ipairs(AjbkSettings.PLACEHOLDERS) do
+    for i = 1, #AjbkSettings.PLACEHOLDERS do
+        local ph = AjbkSettings.PLACEHOLDERS[i]
         items[#items + 1] = {
             text = "{{" .. ph.key .. "}}  " .. _(ph.label),
             keep_menu_open = true,
@@ -1073,6 +1142,8 @@ function AJBK:showPromptDialog(append_placeholder, touchmenu)
                     callback = function()
                         local new_text = dialog:getInputText()
                         if trim(new_text) == "" then
+                            -- 空模板会让请求里只剩上下文，模型无从解释；说清楚而不是静默
+                            self:showInfo(_("提示词不能为空。"), 3)
                             return
                         end
                         local saved

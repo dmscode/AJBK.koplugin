@@ -164,7 +164,8 @@ package.preload["socket.http"] = function()
 end
 package.preload["socketutil"] = function()
     return {
-        set_timeout = function() end,
+        -- 记录超时参数：思考档位必须放宽等待，否则模型还在推理就被判超时
+        set_timeout = function(_, block, total) http_state.timeout = { block, total } end,
         reset_timeout = function() end,
         -- 真实实现里只有这个 sink 会执行 total_timeout
         table_sink = function(t)
@@ -277,6 +278,32 @@ S.removeProvider("b2")
 -- 删掉当前提供商后自动接续到剩下的第一家，避免插件进入"未配置"状态
 check("removeProvider 自动接续", S.getActiveId() == "a1")
 
+-- 写入失败必须回滚：addProvider 先改内存再落盘，失败时若不撤销，
+-- 提示"添加失败"之后只要再保存一次，这半条记录就会进磁盘
+-- 换到目录路径（无法以追加模式打开）后实例会重置，先取这个路径下的基数
+S.setConfigPath([[@@TMP@@]])  -- 模拟只读设置目录
+local providers_before = #S.getProviders()
+local add_ok, add_err = S.addProvider({ id = "rollback", name = "回滚", base_url = "https://z/v1" })
+check("addProvider 写入失败回滚", add_ok == nil and add_err == "unwritable"
+    and #S.getProviders() == providers_before and S.getProvider("rollback") == nil, tostring(add_err))
+S.setConfigPath([[@@TMP@@/ajbk_config_test.lua]])
+
+-- thinking_style 的"关闭"是 nil：表字面量里写 {thinking_style=nil} 等于空表，
+-- 所以清空只能靠 clear_keys 显式传键名
+S.addProvider({ id = "c3", name = "丙", base_url = "https://c/v1", thinking_style = "enable_thinking" })
+local cleared = S.updateProvider("c3", {}, { "thinking_style" })
+check("updateProvider 可清空字段", cleared ~= false and S.getProvider("c3").thinking_style == nil,
+    tostring(S.getProvider("c3").thinking_style))
+
+-- 删掉最后一家：内存里不能留下 active / models 孤儿（磁盘 flush 由 save() 负责）
+S.removeProvider("c3")
+S.removeProvider("a1")
+check("删光提供商后状态清空", S.getActiveId() == nil and #S.getProviders() == 0
+    and S.getModel("a1") == nil)
+-- 还原，后面的菜单/提示词用例仍需要这家提供商
+S.addProvider({ id = "a1", name = "甲", base_url = "https://x/v1", api_key = "sk-test", default_model = "m1" })
+S.setModel("a1", "m2")
+
 -- 提示词模板
 local tpl = "书：{{title}}\n章：{{chapter}}\n词：{{selection}}\n上下文：{{context}}\n未知：{{typo}}"
 local rendered = S.renderPrompt(tpl, {
@@ -306,6 +333,7 @@ check("默认提示词无空壳行", default_rendered:find("书籍", 1, true) ==
     and default_rendered:find("饕餮", 1, true) ~= nil
     and default_rendered:find("{{", 1, true) == nil, default_rendered)
 
+check("思考档位默认 low", S.getThinking() == "low", tostring(S.getThinking()))
 S.setThinking("high")
 check("thinking set/get", S.getThinking() == "high")
 S.setThinking("off")
@@ -321,6 +349,16 @@ check("目标语言自定义", S.getTargetLanguage() == "日文" and not S.isPre
 check("目标语言自定义标签", S.getTargetLanguageLabel() == "日文")
 check("目标语言自定义进提示词", S.renderPrompt("用{{target_language}}解释", { target_language = "日文" }) == "用日文解释")
 check("目标语言预设判定", S.isPresetLanguage("中文") and S.isPresetLanguage("英文"))
+-- 只测"占位符能替换"会漏掉真正的问题：DEFAULT_PROMPT 里根本没写
+-- {{target_language}} 时，上面那条手写模板的断言依然全绿
+check("默认提示词含目标语言占位", S.DEFAULT_PROMPT:find("{{target_language}}", 1, true) ~= nil)
+local tl_vars = { target_language = "中文" }
+local d_zh = S.renderPrompt(S.DEFAULT_PROMPT, tl_vars)
+tl_vars.target_language = "英文"
+local d_en = S.renderPrompt(S.DEFAULT_PROMPT, tl_vars)
+check("默认提示词随目标语言变化", d_zh ~= d_en
+    and d_zh:find("释义语言：中文", 1, true) ~= nil
+    and d_en:find("释义语言：英文", 1, true) ~= nil, #d_zh .. "/" .. #d_en)
 S.setTargetLanguage("中文")
 
 -- 菜单构建：这些函数是纯数据生成，能脱离 KOReader 直接跑。
@@ -353,6 +391,40 @@ end
 check("占位符菜单带 {{key}}", ph_texts_ok)
 local tm = AJBK:genThinkingMenu()
 check("思考模式菜单可构建", #tm >= 5, #tm)
+
+-- 回归：提供商编辑菜单第 7 项（思考参数）曾在 text_func / sub_item_table_func
+-- 里写 for _, s in ipairs()，把模块顶部的 gettext \`_\` 遮成数字；菜单一打开就
+-- attempt to call a number，错误冒出 UIManager 主循环直接杀掉 reader。设备上
+-- 表现为"添加供应商后点任意供应商就重启"，其实与添加动作无关。
+local regress_provider = {
+    id = "regress",
+    name = "回归",
+    base_url = "https://example.com/v1",
+    need_key = true,
+}
+local edit_menu = AJBK:genProviderEditMenu(regress_provider)
+check("提供商编辑菜单项数", #edit_menu == 8, #edit_menu)
+local thinking_item = edit_menu[7]
+local ok_tf, tf_text = pcall(thinking_item.text_func)
+check("思考参数 text_func 不报错", ok_tf and type(tf_text) == "string", tf_text)
+local ok_sub, sub_items = pcall(thinking_item.sub_item_table_func)
+check("思考参数子菜单可构建", ok_sub and type(sub_items) == "table" and #sub_items >= 5,
+    ok_sub and #sub_items or sub_items)
+local sub_text_ok = true
+for si = 1, #(sub_items or {}) do
+    if type(sub_items[si].text) ~= "string" then sub_text_ok = false end
+end
+check("思考参数子菜单文案非空", sub_text_ok)
+
+-- 静态守卫：main.lua 的循环头不许再出现 `for _, x`。
+-- 模块顶部是 local _ = require("gettext")，循环变量叫 _ 会把它遮成数字，
+-- 循环体内（包括延后执行的回调）任何 _("…") 都会在设备上崩掉 reader。
+-- 注释里提到这个写法是允许的，所以先去行注释再查。
+local mf = io.open([[@@BASE@@/main.lua]], "r")
+local m_src = mf and mf:read("*a") or ""
+if mf then mf:close() end
+local m_code = m_src:gsub("%-%-[^\n]*", "")
+check("main.lua 不用 _ 当循环变量", m_code:find("for%s+_%s*,") == nil)
 
 -- 旧配置迁移（v0.1 把配置写在插件目录，v0.2 起改到设置目录）-----------
 -- 迁移逻辑要真的搬文件、搬完删旧文件，且目标已存在时不能覆盖用户新配置。
@@ -542,6 +614,8 @@ check("enable_thinking off", t3.enable_thinking == false)
 local t4 = N.buildThinkingParams("enable_thinking", "medium")
 check("enable_thinking medium→true", t4.enable_thinking == true)
 check("reasoning_effort off→nil", N.buildThinkingParams("reasoning_effort", "off") == nil)
+local t5 = N.buildThinkingParams("reasoning_effort", "low")
+check("reasoning_effort low", t5.reasoning_effort == "low")
 local t6 = N.buildThinkingParams("reasoning_effort", "high")
 check("reasoning_effort high", t6.reasoning_effort == "high")
 local t7 = N.buildThinkingParams("openrouter_reasoning", "off")
@@ -564,6 +638,29 @@ check("postProcess 首行标题", pp("# 释义\n大鼎。") == "释义\n大鼎�
 check("postProcess 嵌套思考块", pp("前<think>中<think>内</think>尾</think>后") == "前后",
     pp("前<think>中<think>内</think>尾</think>后"))
 check("postProcess 空行压缩", pp("甲\n\n\n\n\n乙") == "甲\n\n乙")
+-- 模型漏出的孤立闭合标签（如 </think2>）不能留在正文里
+check("postProcess 孤立闭合标签", pp("甲</think2>乙") == "甲乙", pp("甲</think2>乙"))
+-- 默认低档思考后，"思考永不显示"是硬约束：各种写法都不能漏进释义
+check("postProcess 大写思考块", pp("<THINK>推理</THINK>饕餮") == "饕餮", pp("<THINK>推理</THINK>饕餮"))
+check("postProcess thought 标签", pp("<thought>推理</thought>饕餮") == "饕餮", pp("<thought>推理</thought>饕餮"))
+check("postProcess analysis 标签", pp("<analysis>推理</analysis>饕餮") == "饕餮", pp("<analysis>推理</analysis>饕餮"))
+check("postProcess reasoning 标签", pp("<Reasoning>推理</Reasoning>饕餮") == "饕餮", pp("<Reasoning>推理</Reasoning>饕餮"))
+-- Kimi K2 原始控制 token：tag 消失但推理正文还在，必须整段丢弃
+check("postProcess Kimi 思考段", pp("<|begin_of_thought|>推理<|end_of_thought|><|begin_of_solution|>饕餮") == "饕餮",
+    pp("<|begin_of_thought|>推理<|end_of_thought|><|begin_of_solution|>饕餮"))
+check("postProcess Kimi 未闭合思考", pp("<|begin_of_thought|>推理中") == "", pp("<|begin_of_thought|>推理中"))
+check("postProcess 孤立 Kimi token", pp("<|end_of_thought|>饕餮") == "饕餮", pp("<|end_of_thought|>饕餮"))
+check("postProcess 带属性的思考块", pp('<think type="1">推理</think >饕餮') == "饕餮", pp('<think type="1">推理</think >饕餮'))
+check("postProcess Harmony 思考通道", pp("<|channel|>analysis<|message|>推理<|channel|>final<|message|>饕餮") == "饕餮",
+    pp("<|channel|>analysis<|message|>推理<|channel|>final<|message|>饕餮"))
+check("postProcess Harmony 未闭合思考", pp("<|channel|>analysis<|message|>推理中…") == "",
+    pp("<|channel|>analysis<|message|>推理中…"))
+check("postProcess 大写未闭合思考", pp("甲<Think>乙") == "甲", pp("甲<Think>乙"))
+-- 完整 Harmony 序列带 <|start|>assistant 前导；只删 analysis..final 会把前缀留在释义里
+local harmony_full = "<|start|>assistant<|channel|>analysis<|message|>推理中<|end|><|start|>assistant<|channel|>final<|message|>饕餮"
+check("postProcess 完整 Harmony 序列", pp(harmony_full) == "饕餮", pp(harmony_full))
+check("postProcess Harmony 省略 message 标签", pp("<|channel|>analysis推理<|channel|>final答案") == "答案",
+    pp("<|channel|>analysis推理<|channel|>final答案"))
 check("postProcess 空输入", pp(nil) == "")
 
 -- chatCompletion / fetchModels：注入假响应
@@ -582,10 +679,41 @@ local ok_ok, out = N.chatCompletion(provider, "m", "prompt", "off")
 check("chatCompletion 成功", ok_ok == true and out == "饕餮 tāo tiè，贪食的恶兽。", out)
 check("chatCompletion URL 与鉴权", http_state.last.url == "https://host/v1/chat/completions"
     and http_state.last.headers.Authorization == "Bearer sk-x", http_state.last.url)
+-- 思考 token 与正文共用 max_tokens，额度太小会出现"想完了、正文被挤空"
+check("chatCompletion 留出思考额度", json_state.encoded[1].max_tokens == 4096,
+    tostring(json_state.encoded[1].max_tokens))
+check("关闭思考时用紧凑超时", http_state.timeout ~= nil and http_state.timeout[1] == 60
+    and http_state.timeout[2] == 90,
+    tostring(http_state.timeout and http_state.timeout[1]))
+
+-- 任一思考档位都要放宽等待：低档也可能想几十秒，长档更久
+reset_http(true, 200, "{}")
+json_state.decode_result = { choices = { { message = { content = "饕餮" } } } }
+local ok_low = N.chatCompletion(provider, "m", "prompt", "low")
+check("思考档位放宽超时", ok_low == true and http_state.timeout ~= nil
+    and http_state.timeout[1] == 120 and http_state.timeout[2] == 300,
+    tostring(http_state.timeout and http_state.timeout[2]))
 
 json_state.decode_result = { choices = { { message = { content = "", reasoning_content = "思考中…" } } } }
 local ok_ro, err_ro = N.chatCompletion(provider, "m", "prompt", "off")
 check("chatCompletion 只有思考内容", ok_ro == false and err_ro:find("思考内容", 1, true) ~= nil)
+
+-- reasoning / thinking 字段名各异，正文为空时都要认出来，不能显示成"没有内容"
+reset_http(true, 200, "{}")
+json_state.decode_result = { choices = { { message = { content = "", reasoning = "推理中" } } } }
+local ok_rs, err_rs = N.chatCompletion(provider, "m", "prompt", "low")
+check("chatCompletion 识别 reasoning 字段", ok_rs == false and err_rs:find("思考内容", 1, true) ~= nil, err_rs)
+json_state.decode_result = { choices = { { message = { content = "", thinking = "推理中" } } } }
+local ok_th, err_th = N.chatCompletion(provider, "m", "prompt", "low")
+check("chatCompletion 识别 thinking 字段", ok_th == false and err_th:find("思考内容", 1, true) ~= nil, err_th)
+
+-- 网关把 reasoning_content 原文也塞进正文：同一段必须去掉，否则思考进释义
+local echo = string.rep("推理", 20)
+reset_http(true, 200, "{}")
+json_state.decode_result = { choices = { { message = {
+    content = echo .. "饕餮，贪食的恶兽。", reasoning_content = echo } } } }
+local ok_echo, out_echo = N.chatCompletion(provider, "m", "prompt", "low")
+check("chatCompletion 剥离思考回声", ok_echo == true and out_echo == "饕餮，贪食的恶兽。", tostring(out_echo))
 
 json_state.decode_result = { choices = { { message = { content = "<think>整段思考</think>" } } } }
 local ok_blank, err_blank = N.chatCompletion(provider, "m", "prompt", "off")
@@ -642,6 +770,60 @@ check("fetchModels 鉴权与地址", http_state.last.headers.Authorization == "B
 json_state.decode_result = { data = {} }
 local ok_empty, empty_models = N.fetchModels("https://host/v1", "sk-x")
 check("fetchModels 空列表", ok_empty == true and #empty_models == 0)
+
+-- 完整 endpoint 被粘贴进"根地址"时不能再拼一次 /chat/completions
+reset_http(true, 200, "{}")
+json_state.decode_result = { choices = { { message = { content = "饕餮" } } } }
+local ok_full = N.chatCompletion({ base_url = "https://host/v1/chat/completions" }, "m", "prompt", "off")
+check("chatCompletion 剥离完整 endpoint", ok_full == true
+    and http_state.last.url == "https://host/v1/chat/completions", http_state.last.url)
+json_state.decode_result = { data = { { id = "a" } } }
+local ok_models_full = N.fetchModels("https://host/v1/models/", "sk-x")
+check("fetchModels 剥离完整 endpoint", ok_models_full == true
+    and http_state.last.url == "https://host/v1/models", http_state.last.url)
+
+-- finish_reason=length：回答被截断，必须告诉用户，不能假装完整
+json_state.decode_result = { choices = { { message = { content = "饕餮" }, finish_reason = "length" } } }
+reset_http(true, 200, "{}")
+local ok_len, out_len = N.chatCompletion(provider, "m", "prompt", "off")
+check("chatCompletion 标记截断", ok_len == true and out_len:find("截断", 1, true) ~= nil, out_len)
+
+-- 400 只因为思考参数被拒时，采样参数要留着；旧实现会一并去掉
+reset_http(true, 200, "{}")
+http_state.queue = {
+    { ok = true, code = 400, body = '{"error":{"message":"unknown field: thinking"}}' },
+    { ok = true, code = 200, body = "{}" },
+}
+json_state.decode_result = { choices = { { message = { content = "饕餮" } } } }
+local ok_thr = N.chatCompletion(provider, "m", "prompt", "off")
+check("chatCompletion 只去掉被拒的参数", ok_thr == true and json_state.encoded[2] ~= nil
+    and json_state.encoded[2].max_tokens ~= nil and json_state.encoded[2].enable_thinking == nil,
+    tostring(#json_state.encoded))
+
+-- API 错误信息按 UTF-8 边界截断：199 个 ASCII 后接汉字，第 200 字节正落在汉字中间，
+-- 旧实现 sub(1,200) 会切出半个字，终端/日志里显示成乱码
+reset_http(true, 401, "{}")
+json_state.decode_result = { error = { message = string.rep("a", 199) .. "中" .. string.rep("b", 50) } }
+local ok_utf, err_utf = N.chatCompletion(provider, "m", "prompt", "off")
+check("API 错误按 UTF-8 截断", ok_utf == false and err_utf:find("中", 1, true) == nil
+    and err_utf:find("…", 1, true) ~= nil, #err_utf)
+
+-- 服务端常把同一个模型重复列多遍，也可能返回几百个；去重并限流，
+-- 免得在 256MB 设备上白白占内存
+local dup_data = {}
+for di = 1, 205 do
+    dup_data[di] = { id = di <= 3 and "same-model" or ("m" .. di) }
+end
+json_state.decode_result = { data = dup_data }
+reset_http(true, 200, "{}")
+local ok_dup, dup_models = N.fetchModels("https://host/v1", "sk-x")
+local seen_dup, dup_ok = {}, true
+for mi = 1, #(dup_models or {}) do
+    if seen_dup[dup_models[mi]] then dup_ok = false end
+    seen_dup[dup_models[mi]] = true
+end
+check("fetchModels 去重并限流", ok_dup == true and #dup_models == 200 and dup_ok
+    and seen_dup["same-model"] == true, tostring(#dup_models))
 '''.replace("@@BASE@@", BASE).replace("@@TMP@@", TMP).replace("@@LEGACY@@", LEGACY_DIR))
 
 results = lua.globals().results

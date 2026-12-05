@@ -1,7 +1,5 @@
 # 旧版运行时配置（v0.1 曾写在插件目录；现放到 KOReader 设置目录，仅防误提交）
 ajbk_config.lua
-# 设置目录写探针（异常退出可能残留一份）
-*.probe
 
 # Python
 __pycache__/

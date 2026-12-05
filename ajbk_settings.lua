@@ -30,6 +30,7 @@ local AjbkSettings = {
 --- 用户想换成"只给一句话释义"时，改模板即可，不必改插件。
 AjbkSettings.DEFAULT_PROMPT = table.concat({
     "你是词典，照《现代汉语词典》排版：一个读音一段，段内列义项。只输出条目本身，不要开场白、不要总结。",
+    "释义语言：{{target_language}}。下面的示例只示范排版，不是答案：示例里的中文字句不要照抄。",
     "",
     "选区：{{selection}}",
     "语境：{{title}}｜{{authors}}｜{{chapter}}",
@@ -98,12 +99,15 @@ AjbkSettings.SELECTION_HINTS = {
         .. "只有明显只是半个词（原文是「计算机」而选区只有「计算」）时，才补一段【所在词】。",
 }
 
---- 目标语言：决定释义用哪种语言回答。--- 目标语言：决定释义用哪种语言回答。
---- 只给两个常用项 + 自定义：语言名是自然语言，模型自己就能理解
+--- 目标语言：决定释义用哪种语言回答。
+--- 只给少数常用项 + 自定义：语言名是自然语言，模型自己就能理解
 --- “日本語”/“繁體中文” 这类任意写法，不必枚举一长串。
 AjbkSettings.TARGET_LANGUAGES = {
     { label = "中文", value = "中文" },
     { label = "英文", value = "英文" },
+    -- 值写成一句话而不是"原文"两个字：它要直接嵌进提示词的
+    -- "释义语言：{{target_language}}" 里，模型读到的必须是完整指令
+    { label = "跟随原文", value = "与原文相同的语言" },
 }
 
 --- 模板占位符。label/desc 保持未翻译：菜单里再 _()，
@@ -252,6 +256,11 @@ function AjbkSettings.addProvider(provider)
     end
     providers[#providers + 1] = provider
     if not AjbkSettings.saveProviders(providers) then
+        -- 必须回滚：getProviders() 返回的是设置表内部引用，不回滚的话这次
+        -- 虽然报了失败，内存里已经多出这一家；之后任何一次无关的 save()
+        -- （例如紧接着的 setActiveId）都会把它连带写进磁盘，变成
+        -- "提示添加失败，重启后却出现在列表里"。
+        providers[#providers] = nil
         return nil, "unwritable"
     end
     if #providers == 1 then
@@ -260,13 +269,19 @@ function AjbkSettings.addProvider(provider)
     return provider
 end
 
-function AjbkSettings.updateProvider(id, patch)
+--- 修改提供商字段。patch 里"值为 nil"的键在 Lua 表字面量里根本不存在，
+--- 表达不了"清空"（{ thinking_style = nil } 就是空表），所以清空走 clear_keys：
+--- 需要把某个字段恢复成"未设置"时，把键名放进这个数组。
+function AjbkSettings.updateProvider(id, patch, clear_keys)
     local p = AjbkSettings.getProvider(id)
     if not p then
         return false
     end
-    for k, v in pairs(patch) do
+    for k, v in pairs(patch or {}) do
         p[k] = v
+    end
+    for _, k in ipairs(clear_keys or {}) do
+        p[k] = nil
     end
     return AjbkSettings.saveProviders(AjbkSettings.getProviders())
 end
@@ -282,19 +297,28 @@ function AjbkSettings.removeProvider(id)
                 return nil, "unwritable"
             end
             local models = AjbkSettings.getModels()
-            if models[id] ~= nil then
+            local models_changed = models[id] ~= nil
+            if models_changed then
                 models[id] = nil
                 S():saveSetting("models", models)
             end
+            local active_cleared = false
             if AjbkSettings.getActiveId() == id then
                 -- 删掉的正是当前提供商：接续到剩下的第一家，否则整个插件会
                 -- 陷入"未配置提供商"状态，用户还得再进两层菜单才能恢复
                 local next_id = providers[1] and providers[1].id
                 if next_id then
-                    AjbkSettings.setActiveId(next_id)
+                    AjbkSettings.setActiveId(next_id) -- 内部自带落盘
                 else
                     S():delSetting("active")
+                    active_cleared = true
                 end
+            end
+            -- saveSetting/delSetting 只改内存。删掉最后一家时上面两条分支都
+            -- 不会走到 save()，磁盘上就会留下 models=[id=...] 和旧 active，
+            -- 于是"删光了，重启后模型选择又冒出来"。
+            if models_changed or active_cleared then
+                save()
             end
             return p
         end
@@ -359,6 +383,32 @@ function AjbkSettings.resetPrompt()
     return save()
 end
 
+--- 占位符渲染成空后，行里会留下 "书名｜｜章节" 这种空洞：整行删掉的
+--- 规则只在**所有**占位符都为空时生效，一行里有多个占位符、只空了中间
+--- 几个时，分隔符就露出来了（实测渲染出过 "上下文：A||"）。
+--- 只在确实发生过空渲染的行上调用，避免动到用户模板里正常的多余分隔符。
+local SEPARATORS = { "｜", "|", "、", "，", ",", "／", "/", "·" }
+
+local function pattern_escape(ch)
+    return (ch:gsub("[%^%$%(%)%%%.%[%]%*%+%-%?]", "%%%0"))
+end
+
+local function collapse_empty_separators(line)
+    for _, sep in ipairs(SEPARATORS) do
+        local pat = pattern_escape(sep) .. "%s*" .. pattern_escape(sep)
+        -- 三个占位符空了中间一个会连着出现三个分隔符，多折叠几轮
+        for _round = 1, 3 do
+            local collapsed = line:gsub(pat, sep)
+            if collapsed == line then break end
+            line = collapsed
+        end
+        -- 空占位符在行首/行尾时，隔符会顶到边上：去掉
+        local esc = pattern_escape(sep)
+        line = line:gsub("^%s*" .. esc .. "%s*", ""):gsub("%s*" .. esc .. "%s*$", "")
+    end
+    return (line:gsub("%s+$", ""))
+end
+
 --- 渲染提示词模板。
 --- 规则：
 ---   * 一行里所有占位符都渲染为空 → 整行（连同换行）删掉，于是
@@ -406,8 +456,11 @@ function AjbkSettings.renderPrompt(prompt, vars)
             end
             return v
         end)
-        if total == 0 or total > empty then
+        if total == 0 then
             out[#out + 1] = rendered
+        elseif total > empty then
+            -- 有空渲染才清理残留分隔符；整行都空的情况上面已按整行删除
+            out[#out + 1] = collapse_empty_separators(rendered)
         end
     end
 
@@ -424,8 +477,10 @@ end
 
 --- 思考模式 --------------------------------------------------------
 
+-- 默认最低档思考：现在多数模型都带推理能力，关掉反而浪费；低档只多等
+-- 几秒，比 off 更不容易答错典故与词性。老配置里显式存过的档位不受影响。
 function AjbkSettings.getThinking()
-    return S():readSetting("thinking", "off")
+    return S():readSetting("thinking", "low")
 end
 
 --- 思考参数的映射方式。预设插件自带 thinking_style，自定义提供商要能手动指定，
@@ -433,11 +488,11 @@ end
 --- key 与 ajbk_net.buildThinkingParams 的 style 分支一一对应。
 AjbkSettings.THINKING_STYLES = {
     { key = nil, label = "无（不发送）" },
-    { key = "thinking_type", label = "thinking.type（智谱 GLM / MiniMax / 方舟）" },
-    { key = "enable_thinking", label = "enable_thinking（DeepSeek / Kimi / 硅基流动）" },
-    { key = "reasoning_effort", label = "reasoning_effort（OpenAI / Gemini / Mistral）" },
+    { key = "thinking_type", label = "thinking.type（智谱 GLM / MiniMax / 火山方舟）" },
+    { key = "enable_thinking", label = "enable_thinking（硅基流动 / 通义千问）" },
+    { key = "reasoning_effort", label = "reasoning_effort（OpenAI / Gemini）" },
     { key = "openrouter_reasoning", label = "reasoning.effort（OpenRouter）" },
-    { key = "model_choice", label = "不支持（靠选模型区分思考与非思考）" },
+    { key = "model_choice", label = "不支持（靠选模型区分，如 DeepSeek / Kimi）" },
 }
 
 function AjbkSettings.setThinking(level)
@@ -457,9 +512,9 @@ function AjbkSettings.setTargetLanguage(value)
     return save()
 end
 
---- 是否为预设项（中文 / 英文）；不在列表里的都算自定义
+--- 是否为内置语言项（中文 / 英文 / 跟随原文）；不在列表里的都算自定义
 function AjbkSettings.isPresetLanguage(value)
-    for index, item in ipairs(AjbkSettings.TARGET_LANGUAGES) do
+    for _, item in ipairs(AjbkSettings.TARGET_LANGUAGES) do
         if item.value == value then
             return true
         end
@@ -470,7 +525,7 @@ end
 --- 菜单显示用：自定义值原样显示
 function AjbkSettings.getTargetLanguageLabel()
     local value = AjbkSettings.getTargetLanguage()
-    for index, item in ipairs(AjbkSettings.TARGET_LANGUAGES) do
+    for _, item in ipairs(AjbkSettings.TARGET_LANGUAGES) do
         if item.value == value then
             return item.label
         end

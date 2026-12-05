@@ -89,18 +89,22 @@ end
 
 --- 压掉换行与连续空白，再按字符截断。提示词是单行上下文，
 --- 原样带入换行会把模板结构撑乱。
+--- 第二个返回值是原文码位数：调用方常要报字数，单独再数一遍就得把整段
+--- 文本重新拆一次 UTF-8，长选区上等于白做一次全量解码。
 local function clip(s, max)
     if type(s) ~= "string" then
-        return ""
+        return "", 0
     end
     s = util.trim((s:gsub("%s+", " ")))
     if s == "" then
-        return ""
+        return "", 0
     end
-    if charCount(s) <= max then
-        return s
+    local chars = util.splitToChars(s)
+    local n = #chars
+    if n <= max then
+        return s, n
     end
-    return table.concat(util.splitToChars(s), "", 1, max) .. "…"
+    return table.concat(chars, "", 1, max) .. "…", n
 end
 
 --- 取 UTF-8 字符串首字符的码位。自己解一遍而不是依赖 ffi/util，
@@ -194,9 +198,10 @@ function AjbkContext.build(ui, selection, selected_text, provider, model)
     local doc = ui and ui.document
     -- 只在空白上规整一下，不再截断正文；字数按完整选区的字符数报，别报截断后的长度
     local selection_text = type(selection) == "string" and util.trim((selection:gsub("%s+", " "))) or ""
+    local selection_trimmed, selection_len = clip(selection_text, MAX_SELECTION_CHARS)
     local vars = {
-        selection = clip(selection_text, MAX_SELECTION_CHARS),
-        selection_chars = "",
+        selection = selection_trimmed,
+        selection_chars = tostring(selection_len),
         context = "", context_before = "", context_after = "", sentence = "",
         fragment_note = "",
         title = "", authors = "", series = "", language = "",
@@ -204,7 +209,6 @@ function AjbkContext.build(ui, selection, selected_text, provider, model)
         date = "", time = "",
         provider = "", model = "",
     }
-    vars.selection_chars = tostring(charCount(selection_text))
 
     local props = docProps(ui, doc)
     vars.title = clip(props.title, 100)
